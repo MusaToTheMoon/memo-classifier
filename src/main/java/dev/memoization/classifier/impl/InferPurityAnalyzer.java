@@ -29,6 +29,17 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
     private final ObjectMapper objectMapper = new ObjectMapper();
     private static final Set<String> ALLOWED_SKIPPED_METHODS = Set.of(); // empty for now. Store stdlib methods that are pure.
 
+    /**
+     * Enum to represent different project types and their build strategies.
+     */
+    private enum ProjectType {
+        JAVA_MAVEN,
+        KOTLIN_MAVEN,
+        JAVA_GRADLE,
+        KOTLIN_GRADLE,
+        STANDALONE_JAVA
+    }
+
     @Override
     public Set<String> getImpureMethods(String projectPath) throws MemoizationAnalysisException {
         logger.info("Running Infer --impurity analysis...");
@@ -56,26 +67,34 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
             tempDir = Files.createTempDirectory("infer-analysis-");
             String outputDir = tempDir.toAbsolutePath().toString();
 
+            // Detect project type and setup appropriate build command
+            ProjectType projectType = detectProjectType(projectPath);
+            logger.info("Detected project type: {}", projectType);
+
             List<String> command = new ArrayList<>(List.of("infer", "run", analysisFlag, "--results-dir", outputDir, "--"));
 
-            // Check for Maven project, otherwise fall back to javac
-            File pomFile = new File(projectPath, "pom.xml");
-            if (pomFile.exists()) {
-                logger.info("Found pom.xml, using Maven for build.");
-                command.add("mvn");
-                command.add("clean");
-                command.add("package");
-            } else {
-                logger.info("No pom.xml found, falling back to javac.");
-                try (Stream<Path> walk = Files.walk(Paths.get(projectPath))) {
-                    List<String> javaFiles = walk.map(Path::toString).filter(f -> f.endsWith(".java")).collect(Collectors.toList());
-                    if (javaFiles.isEmpty()) {
-                        logger.warn("No .java files found in {}. Skipping Infer analysis.", projectPath);
+            // System.out.println(projectType);
+            // System.exit(0);
+            switch (projectType) {
+                case JAVA_MAVEN:
+                    setupJavaMavenBuild(command);
+                    break;
+                case KOTLIN_MAVEN:
+                    setupKotlinMavenBuild(command, projectPath);
+                    break;
+                case JAVA_GRADLE:
+                    setupJavaGradleBuild(command);
+                    break;
+                case KOTLIN_GRADLE:
+                    setupKotlinGradleBuild(command, projectPath);
+                    break;
+                case STANDALONE_JAVA:
+                    if (!setupStandaloneJavaBuild(command, projectPath)) {
                         return new HashSet<>();
                     }
-                    command.add("javac");
-                    command.addAll(javaFiles);
-                }
+                    break;
+                default:
+                    throw new MemoizationAnalysisException("Unsupported project type: " + projectType);
             }
 
             ProcessBuilder pb = new ProcessBuilder(command);
@@ -125,6 +144,246 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
             throw new MemoizationAnalysisException("Failed to run Infer analysis with flag " + analysisFlag, e);
         } finally {
             cleanupDirectory(tempDir);
+        }
+    }
+
+    /**
+     * Detects the project type based on file structure and contents.
+     */
+    private ProjectType detectProjectType(String projectPath) throws IOException {
+        File pomFile = new File(projectPath, "pom.xml");
+        File buildGradle = new File(projectPath, "build.gradle");
+        File buildGradleKts = new File(projectPath, "build.gradle.kts");
+        File settingsGradle = new File(projectPath, "settings.gradle");
+        File settingsGradleKts = new File(projectPath, "settings.gradle.kts");
+
+        boolean isMaven = pomFile.exists();
+        boolean isGradle = buildGradle.exists() || buildGradleKts.exists() || settingsGradle.exists() || settingsGradleKts.exists();
+
+        if (isMaven) {
+            // Maven project - check if it's Java or Kotlin
+            if (hasKotlinSources(projectPath)) {
+                return ProjectType.KOTLIN_MAVEN;
+            } else {
+                return ProjectType.JAVA_MAVEN;
+            }
+        } else if (isGradle) {
+            // Gradle project - check if it's Java or Kotlin
+            if (hasKotlinSources(projectPath)) {
+                return ProjectType.KOTLIN_GRADLE;
+            } else {
+                return ProjectType.JAVA_GRADLE;
+            }
+        } else {
+            // No Maven or Gradle, assume standalone .java file
+            return ProjectType.STANDALONE_JAVA;
+        }
+    }
+
+    /**
+     * Checks if the project contains Kotlin source files.
+     */
+    private boolean hasKotlinSources(String projectPath) throws IOException {
+        Path srcPath = Paths.get(projectPath, "src");
+        if (!Files.exists(srcPath)) {
+            return false;
+        }
+
+        try (Stream<Path> walk = Files.walk(srcPath)) {
+            return walk.anyMatch(path -> path.toString().endsWith(".kt"));
+        }
+    }
+
+    /**
+     * Sets up build command for Java Maven projects.
+     */
+    private void setupJavaMavenBuild(List<String> command) {
+        logger.info("Setting up Java Maven build command");
+        command.add("mvn");
+        command.add("clean");
+        command.add("package");
+    }
+
+    /**
+     * Sets up build command for Kotlin Maven projects.
+     * Uses Maven to handle the Kotlin compilation properly.
+     */
+    private void setupKotlinMavenBuild(List<String> command, String projectPath) throws MemoizationAnalysisException {
+        logger.info("Setting up Kotlin Maven build command");
+        
+        try {
+            // Step 1: Run 'mvn dependency:copy-dependencies'
+            logger.info("Running 'mvn dependency:copy-dependencies'...");
+            ProcessBuilder depBuilder = new ProcessBuilder("mvn", "dependency:copy-dependencies");
+            depBuilder.directory(new File(projectPath));
+            depBuilder.redirectErrorStream(true);
+            Process depProcess = depBuilder.start();
+
+            // Capture output for debugging
+            StringBuilder mvnOutput = new StringBuilder();
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(depProcess.getInputStream()))) {
+                reader.lines().forEach(line -> mvnOutput.append(line).append("\n"));
+            }
+
+            if (!depProcess.waitFor(5, TimeUnit.MINUTES) || depProcess.exitValue() != 0) {
+                throw new MemoizationAnalysisException("Failed to copy dependencies using Maven. Output:\n" + mvnOutput);
+            }
+            logger.info("Maven dependencies copied successfully.");
+
+            // Step 2: Create target/classes directory
+            Path targetClasses = Paths.get(projectPath, "target", "classes");
+            Files.createDirectories(targetClasses);
+
+            // Step 3: Construct classpath from copied dependencies
+            Path dependencyDir = Paths.get(projectPath, "target", "dependency");
+            String classpath;
+            if (Files.exists(dependencyDir) && Files.isDirectory(dependencyDir)) {
+                try (Stream<Path> walk = Files.walk(dependencyDir)) {
+                    classpath = walk.filter(p -> p.toString().endsWith(".jar"))
+                                    .map(Path::toString)
+                                    .collect(Collectors.joining(File.pathSeparator));
+                }
+            } else {
+                logger.warn("Dependency directory not found, classpath will be empty.");
+                classpath = "";
+            }
+
+            // Step 4: Find all .kt source files
+            List<String> kotlinFiles;
+            try (Stream<Path> walk = Files.walk(Paths.get(projectPath, "src"))) {
+                kotlinFiles = walk.map(Path::toString)
+                                  .filter(f -> f.endsWith(".kt"))
+                                  .collect(Collectors.toList());
+            }
+            if (kotlinFiles.isEmpty()) {
+                throw new MemoizationAnalysisException("No .kt files found in the project.");
+            }
+
+            // Step 5: Construct the kotlinc command
+            command.add("kotlinc");
+            if (!classpath.isEmpty()) {
+                command.add("-cp");
+                command.add(classpath);
+            }
+            command.addAll(kotlinFiles);
+            command.add("-d");
+            command.add(targetClasses.toString());
+
+        } catch (IOException | InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new MemoizationAnalysisException("Error during Kotlin project setup", e);
+        }
+    }
+
+    /**
+     * Sets up build command for Kotlin Gradle projects using a dynamic classpath discovery.
+     */
+    private void setupKotlinGradleBuild(List<String> command, String projectPath) throws MemoizationAnalysisException {
+        logger.info("Setting up dynamic Kotlin Gradle build command");
+        File initScript = null;
+        try {
+            // Step 1: Create the init.gradle.kts script to print the classpath
+            initScript = File.createTempFile("init", ".gradle.kts");
+            try (PrintWriter writer = new PrintWriter(initScript)) {
+                writer.println("allprojects {");
+                writer.println("    tasks.register(\"printClasspath\") {");
+                writer.println("        doLast {");
+                writer.println("            val classpath = configurations.getByName(\"runtimeClasspath\").files.joinToString(separator = System.getProperty(\"path.separator\"))");
+                writer.println("            println(classpath)");
+                writer.println("        }");
+                writer.println("    }");
+                writer.println("}");
+            }
+
+            // Step 2: Run Gradle to get the classpath string
+            logger.info("Running './gradlew printClasspath' to get project classpath...");
+            ProcessBuilder cpBuilder = new ProcessBuilder("./gradlew", "-q", "--init-script", initScript.getAbsolutePath(), "printClasspath");
+            cpBuilder.directory(new File(projectPath));
+            
+            Process cpProcess = cpBuilder.start();
+            
+            StringBuilder classpathOutput = new StringBuilder();
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(cpProcess.getInputStream()))) {
+                // The output might have a trailing newline, which we'll trim later.
+                classpathOutput.append(reader.lines().collect(Collectors.joining()));
+            }
+
+            StringBuilder errorOutput = new StringBuilder();
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(cpProcess.getErrorStream()))) {
+                reader.lines().forEach(line -> errorOutput.append(line).append("\n"));
+            }
+
+            if (!cpProcess.waitFor(5, TimeUnit.MINUTES) || cpProcess.exitValue() != 0) {
+                throw new MemoizationAnalysisException("Failed to get classpath from Gradle. Error:\n" + errorOutput);
+            }
+            String classpath = classpathOutput.toString().trim();
+            logger.info("Successfully retrieved classpath from Gradle.");
+
+            // Step 3: Define and create the output directory for kotlinc
+            Path outputDir = Paths.get(projectPath, "build", "classes", "kotlin", "main");
+            Files.createDirectories(outputDir);
+
+            // Step 4: Find all .kt source files dynamically
+            List<String> kotlinFiles;
+            try (Stream<Path> walk = Files.walk(Paths.get(projectPath, "src"))) {
+                kotlinFiles = walk.map(Path::toString)
+                                  .filter(f -> f.endsWith(".kt"))
+                                  .collect(Collectors.toList());
+            }
+            if (kotlinFiles.isEmpty()) {
+                throw new MemoizationAnalysisException("No .kt files found in the project's src directory.");
+            }
+
+            // Step 5: Construct the final kotlinc command for infer to capture
+            command.add("kotlinc");
+            if (!classpath.isEmpty()) {
+                command.add("-cp");
+                command.add(classpath);
+            }
+            command.addAll(kotlinFiles);
+            command.add("-d");
+            command.add(outputDir.toString());
+
+        } catch (IOException | InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new MemoizationAnalysisException("Error during Kotlin Gradle project setup", e);
+        } finally {
+            if (initScript != null) {
+                initScript.delete();
+            }
+        }
+    }
+
+    /**
+     * Sets up build command for Java Gradle projects.
+     */
+    private void setupJavaGradleBuild(List<String> command) {
+        logger.info("Setting up Java Gradle build command using shell to preserve environment.");
+        command.add("./gradlew");
+        command.add("clean");
+        command.add("build");
+    }
+
+    /**
+     * Sets up build command for standalone Java projects.
+     * Returns false if no Java files are found.
+     */
+    private boolean setupStandaloneJavaBuild(List<String> command, String projectPath) throws IOException {
+        logger.info("Setting up standalone Java build command");
+        
+        try (Stream<Path> walk = Files.walk(Paths.get(projectPath))) {
+            List<String> javaFiles = walk.map(Path::toString)
+                    .filter(f -> f.endsWith(".java"))
+                    .collect(Collectors.toList());
+            
+            if (javaFiles.isEmpty()) {
+                logger.warn("No .java files found in {}. Skipping Infer analysis.", projectPath);
+                return false;
+            }
+            
+            command.add("javac");
+            command.addAll(javaFiles);
+            return true;
         }
     }
 
