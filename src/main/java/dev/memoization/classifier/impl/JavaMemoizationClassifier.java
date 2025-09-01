@@ -19,7 +19,9 @@ import sootup.java.core.JavaSootClass;
 import sootup.java.core.views.JavaView;
 import sootup.java.frontend.inputlocation.JavaSourcePathAnalysisInputLocation;
 
+import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -33,6 +35,7 @@ import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 public class JavaMemoizationClassifier implements MemoizationClassifier {
 
@@ -59,9 +62,10 @@ public class JavaMemoizationClassifier implements MemoizationClassifier {
         this.purityAnalyzer = purityAnalyzer;
     }
 
-    private List<JavaSootClass> getUserClassesFromJar(String jarPath) throws MemoizationAnalysisException {
+    // Maven-generated JARs: findApplicationPackage() requires Maven-generated JAR
+    private List<JavaSootClass> getUserClassesFromMavenJar(String jarPath) throws MemoizationAnalysisException {
         // Dynamically find the application's package name from the JAR
-        String appPackage = findApplicationPackage(jarPath);
+        String appPackage = findApplicationPackage(jarPath); // this method requires jar to be maven-generated
         logger.info("Dynamically identified application package as: {}", appPackage);
 
 
@@ -84,6 +88,43 @@ public class JavaMemoizationClassifier implements MemoizationClassifier {
         return userClasses;
     }
 
+    private List<JavaSootClass> getUserClassesFromGradleJar(String jarPath) throws MemoizationAnalysisException {
+        String appPackage = findApplicationPackageGradle(jarPath);
+        logger.info("Dynamically identified application package from Gradle JAR as: {}", appPackage);
+
+        AnalysisInputLocation jarLocation = new JavaClassPathAnalysisInputLocation(jarPath, SourceType.Application);
+        JavaView view = new JavaView(List.of(jarLocation));
+
+        List<JavaSootClass> userClasses = new ArrayList<>();
+        view.getClasses().forEach(sc -> {
+            if (sc.getName().startsWith(appPackage)) {
+                userClasses.add(sc);
+            }
+        });
+
+        logger.info("Found {} user classes to analyze in package {}", userClasses.size(), appPackage);
+        return userClasses;
+    }
+
+    // Kotlin
+    private List<JavaSootClass> getUserClassesFromGenericJar(String jarPath) throws MemoizationAnalysisException {
+        logger.info("Analyzing generic JAR, treating all classes as application classes: {}", jarPath);
+        // System.out.println("Analyzing generic JAR: " + jarPath);
+        // System.exit(0);
+        AnalysisInputLocation jarLocation = new JavaClassPathAnalysisInputLocation(jarPath, SourceType.Application);
+        JavaView view = new JavaView(List.of(jarLocation));
+
+        List<JavaSootClass> userClasses = new ArrayList<>();
+        view.getClasses().forEach(sc -> {
+            if (sc.isApplicationClass()) {
+                userClasses.add(sc);
+            }
+        });
+
+        logger.info("Found {} user classes to analyze in generic JAR {}", userClasses.size(), jarPath);
+        return userClasses;
+    }
+
     private List<JavaSootClass> getUserClassesFromDotJava(String dotJava) throws MemoizationAnalysisException {
         // SootUp/WALA needs a valid JDK to analyze even simple files.
         // This is now expected to be set by the runner script.
@@ -103,7 +144,7 @@ public class JavaMemoizationClassifier implements MemoizationClassifier {
         List<AnalysisInputLocation> inputLocations = Arrays.asList(sourceLocation, runtimeLocation);
         JavaView view = new JavaView(inputLocations);
 
-        // // Filter classes to only those defined in the source input location
+        // Filter classes to only those defined in the source input location
         List<JavaSootClass> userClasses = new ArrayList<>();
         view.getClasses().forEach(sc -> {
             if (sc.isApplicationClass()) {
@@ -127,7 +168,19 @@ public class JavaMemoizationClassifier implements MemoizationClassifier {
         // Step 2: Get user classes based on the input type (JAR or .java file)
         List<JavaSootClass> userClasses;
         if (filePath.toLowerCase().endsWith(".jar")) {
-            userClasses = getUserClassesFromJar(filePath);
+            if (isGradleProject(projectPath)) {
+                // System.out.println("GRADLE FOOOOOO");
+                // System.exit(0);
+                userClasses = getUserClassesFromGradleJar(filePath);
+            } else if (isKotlinProject(projectPath)) {
+                // System.out.println("KOTLIN FOOOOOO");
+                // System.exit(0);
+                userClasses = getUserClassesFromGenericJar(filePath); // Keep generic for Kotlin
+            } else {
+                // System.out.println("MAVEN FOOOOOO");
+                // System.exit(0);
+                userClasses = getUserClassesFromMavenJar(filePath);
+            }
         } else if (filePath.toLowerCase().endsWith(".java")) {
             userClasses = getUserClassesFromDotJava(filePath);
         } else {
@@ -155,6 +208,47 @@ public class JavaMemoizationClassifier implements MemoizationClassifier {
         logger.info("Returning {} pure methods. Further memoization checks can be added here.", pureMethods.size());
 
         return new ArrayList<>(pureMethods);
+    }
+
+    private boolean isKotlinProject(String projectPath) {
+        Path srcPath = Paths.get(projectPath, "src");
+        if (!Files.exists(srcPath)) {
+            return false;
+        }
+        try (Stream<Path> walk = Files.walk(srcPath)) {
+            return walk.anyMatch(p -> p.toString().endsWith(".kt"));
+        } catch (IOException e) {
+            logger.warn("Error checking for Kotlin files, assuming not a Kotlin project.", e);
+            return false;
+        }
+    }
+
+    private boolean isGradleProject(String projectPath) {
+        Path projectDir = Paths.get(projectPath);
+        // Check for build.gradle, or settings.gradle/settings.gradle.kts
+        return Files.exists(projectDir.resolve("build.gradle")) ||
+               Files.exists(projectDir.resolve("settings.gradle"));
+    }
+
+    private String findApplicationPackageGradle(String jarPath) throws MemoizationAnalysisException {
+        try (JarFile jarFile = new JarFile(jarPath)) {
+            java.util.jar.Manifest manifest = jarFile.getManifest();
+            if (manifest != null) {
+                String mainClass = manifest.getMainAttributes().getValue("Main-Class");
+                if (mainClass != null && !mainClass.isBlank()) {
+                    int lastDot = mainClass.lastIndexOf('.');
+                    if (lastDot != -1) {
+                        return mainClass.substring(0, lastDot);
+                    }
+                }
+            }
+        } catch (IOException e) {
+            throw new MemoizationAnalysisException("Error reading JAR file to find application package: " + jarPath, e);
+        }
+
+        throw new MemoizationAnalysisException(
+                "Could not determine application package for JAR: " + jarPath
+                        + ". No 'Main-Class' attribute found in MANIFEST.MF.");
     }
 
     private String findApplicationPackage(String jarPath) throws MemoizationAnalysisException {
@@ -304,7 +398,7 @@ public class JavaMemoizationClassifier implements MemoizationClassifier {
  * [DONE] write simple script to run -- test and fix
  * 
  * LATER:
- * Add support for kotlin through bytecode, i guess
+ * [X] Add support for kotlin through bytecode, i guess
  * Extend hasImmutableParameters to include other immutable types defined in
  * Android and Java.
  * 
