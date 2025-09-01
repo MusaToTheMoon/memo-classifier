@@ -1,16 +1,16 @@
 #!/bin/bash
 
-# Test script for JavaMemoizationClassifierUpdated with InferPurityAnalyzer
+# Test script for JavaMemoizationClassifier with InferPurityAnalyzer
 # Usage: ./test_classifier.sh [project_path]
 
 set -e  # Exit on any error
 
 # Default project path if none provided
-DEFAULT_PROJECT="/Users/musanto/Documents/Karim_Research/Memoization/infer_testing/linked_list_demo"
+DEFAULT_PROJECT="/Users/musanto/Documents/Karim_Research/Memoization/infer_testing/linked_list_demo_kotlin"
 PROJECT_PATH="${1:-$DEFAULT_PROJECT}"
-JAR_PATH="/Users/musanto/Documents/Karim_Research/Memoization/infer_testing/linked_list_demo/target/linkedlist-app-1.0.0.jar"
+JAR_PATH="/Users/musanto/Documents/Karim_Research/Memoization/infer_testing/linked_list_demo_kotlin/target/linkedlist-kotlin.jar"
 
-echo "Testing JavaMemoizationClassifierUpdated with project: $PROJECT_PATH"
+echo "Testing JavaMemoizationClassifier with project: $PROJECT_PATH"
 echo
 
 # Check if project directory exists
@@ -25,7 +25,7 @@ fi
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
 cd "$SCRIPT_DIR"
 
-echo "Building the project..."
+echo "Building the classification tool..."
 mvn compile -q
 
 echo "Running the test..."
