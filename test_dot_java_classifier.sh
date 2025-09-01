@@ -25,7 +25,7 @@ fi
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
 cd "$SCRIPT_DIR"
 
-echo "Building the project..."
+echo "Building the classification tool..."
 mvn compile -q
 
 echo "Running the test..."
