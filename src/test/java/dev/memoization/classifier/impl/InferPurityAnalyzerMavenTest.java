@@ -1,6 +1,7 @@
 package dev.memoization.classifier.impl;
 
 import dev.memoization.classifier.MemoizationAnalysisException;
+import dev.memoization.classifier.ProjectType;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledOnOs;
@@ -22,7 +23,7 @@ public class InferPurityAnalyzerMavenTest {
     @Test
     void testGetImpureMethodsWithRealMavenProject() throws MemoizationAnalysisException {
         // When
-        Set<String> impureMethods = analyzer.getImpureMethods(PROJECT_PATH);
+        Set<String> impureMethods = analyzer.getImpureMethods(PROJECT_PATH, ProjectType.JAVA_MAVEN);
 
         // Then
         System.out.println("Found " + impureMethods.size() + " impure methods:");

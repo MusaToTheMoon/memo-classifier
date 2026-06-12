@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.memoization.classifier.MemoizationAnalysisException;
 import dev.memoization.classifier.MethodInfo;
+import dev.memoization.classifier.ProjectType;
 import dev.memoization.classifier.PurityAnalyzer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -14,10 +15,14 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import java.nio.file.StandardCopyOption;
 
 /**
  * An implementation of PurityAnalyzer that uses Facebook's Infer tool.
@@ -29,52 +34,46 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
     private final ObjectMapper objectMapper = new ObjectMapper();
     private static final Set<String> ALLOWED_SKIPPED_METHODS = Set.of(); // empty for now. Store stdlib methods that are pure.
 
-    /**
-     * Enum to represent different project types and their build strategies.
-     */
-    private enum ProjectType {
-        JAVA_MAVEN,
-        KOTLIN_MAVEN,
-        JAVA_GRADLE,
-        KOTLIN_GRADLE,
-        STANDALONE_JAVA
-    }
-
     @Override
-    public Set<String> getImpureMethods(String projectPath) throws MemoizationAnalysisException {
+    public Set<String> getImpureMethods(String projectPath, ProjectType projectType) throws MemoizationAnalysisException {
         logger.info("Running Infer --impurity analysis...");
-        return runInfer(projectPath, "--impurity-only", "IMPURE_FUNCTION");
+        return runInfer(projectPath, "--impurity-only", "IMPURE_FUNCTION", projectType);
     }
 
     @Override
-    public Set<String> getPureMethods(String projectPath) throws MemoizationAnalysisException {
+    public Set<String> getPureMethods(String projectPath, ProjectType projectType) throws MemoizationAnalysisException {
         logger.info("Running Infer --purity analysis...");
-        return runInfer(projectPath, "--purity-only", "PURE_FUNCTION");
+        return runInfer(projectPath, "--purity-only", "PURE_FUNCTION", projectType);
     }
 
-    /**
-     * A generic method to run an Infer analysis.
-     * @param projectPath The path to the source code.
-     * @param analysisFlag The Infer command-line flag (e.g., "--impurity-only" or "--purity-only").
-     * @param bugType The "bug_type" string to look for in the JSON report.
-     * @return A set of Soot signatures for methods matching the analysis type.
-     */
-    private Set<String> runInfer(String projectPath, String analysisFlag, String bugType) throws MemoizationAnalysisException {
+    private Set<String> runInfer(String projectPath, String analysisFlag, String bugType, ProjectType projectType) throws MemoizationAnalysisException {
         logger.info("Starting Infer analysis with flag: {}", analysisFlag);
-        Path tempDir = null;
+        
+        // To handle the case of KOTLIN_JAVA_GRADLE_ANDROID, we need to call this method twice.
+        if (projectType == ProjectType.KOTLIN_JAVA_GRADLE_ANDROID) {
+            Set<String> combinedSignatures = new HashSet<>();
+            combinedSignatures = runInfer(projectPath, analysisFlag, bugType, ProjectType.JAVA_GRADLE_ANDROID);
+            combinedSignatures.addAll(runInfer(projectPath, analysisFlag, bugType, ProjectType.KOTLIN_GRADLE_ANDROID));
+            return combinedSignatures;
+        }
+
+        Path inferOutputDir = null;
+        // FIX 1: Declare a separate temp directory for AAR extraction.
+        Path aarExtractionDir = null; 
         try {
             checkInferAvailability();
-            tempDir = Files.createTempDirectory("infer-analysis-");
-            String outputDir = tempDir.toAbsolutePath().toString();
+            inferOutputDir = Files.createTempDirectory("infer-analysis-");
+            String outputDirPath = inferOutputDir.toAbsolutePath().toString();
 
-            // Detect project type and setup appropriate build command
-            ProjectType projectType = detectProjectType(projectPath);
-            logger.info("Detected project type: {}", projectType);
+            if (projectType == null) {
+                projectType = detectProjectType(projectPath);
+                logger.info("Detected project type: {}", projectType);
+            }
 
-            List<String> command = new ArrayList<>(List.of("infer", "run", analysisFlag, "--results-dir", outputDir, "--"));
+            List<String> command = new ArrayList<>(List.of("infer", "run", analysisFlag, "--results-dir", outputDirPath, "--"));
+            
+            // Set<String> combinedSignatures = new HashSet<>();            
 
-            // System.out.println(projectType);
-            // System.exit(0);
             switch (projectType) {
                 case JAVA_MAVEN:
                     setupJavaMavenBuild(command);
@@ -87,6 +86,25 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
                     break;
                 case KOTLIN_GRADLE:
                     setupKotlinGradleBuild(command, projectPath);
+                    break;
+                case JAVA_GRADLE_ANDROID:
+                    setupJavaGradleAndroidBuild(command);
+                    break;
+                case KOTLIN_GRADLE_ANDROID:
+                    // FIX 2: Create the AAR directory here so its lifecycle is tied to the whole run.
+                    aarExtractionDir = Files.createTempDirectory("infer-android-libs-");
+                    try {
+                        setupKotlinGradleAndroidBuild(command, projectPath, aarExtractionDir);
+                    } catch (MemoizationAnalysisException e) {
+                        if (e.getMessage().contains("No .kt files found in the project's main source directory.")) {
+                            return new HashSet<>();
+                        } else {throw e;}
+                    }
+                    break;
+                case KOTLIN_JAVA_GRADLE_ANDROID:
+                    // combinedSignatures = runInfer(projectPath, analysisFlag, bugType, ProjectType.JAVA_GRADLE_ANDROID);
+                    // combinedSignatures.addAll(runInfer(projectPath, analysisFlag, bugType, ProjectType.KOTLIN_GRADLE_ANDROID));
+                    // return combinedSignatures;
                     break;
                 case STANDALONE_JAVA:
                     if (!setupStandaloneJavaBuild(command, projectPath)) {
@@ -101,21 +119,19 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
             pb.directory(new File(projectPath));
             pb.redirectErrorStream(true);
 
-            // --- Timer Start ---
             long startTime = System.nanoTime();
             logger.info("Executing Infer command...");
 
-            final int maxAttempts = 2; // Retry once if it fails
+            final int maxAttempts = 2;
             StringBuilder output = new StringBuilder();
 
             for (int attempt = 1; attempt <= maxAttempts; attempt++) {
                 Process process = pb.start();
-                output.setLength(0); // Clear output for each attempt
+                output.setLength(0);
                 try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
                     reader.lines().forEach(line -> output.append(line).append("\n"));
                 }
 
-                // Handle timeout: this should exit immediately, regardless of attempts.
                 if (!process.waitFor(INFER_TIMEOUT_MINUTES, TimeUnit.MINUTES)) {
                     process.destroyForcibly();
                     throw new MemoizationAnalysisException("Infer analysis timed out after " + INFER_TIMEOUT_MINUTES + " minutes.");
@@ -124,26 +140,140 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
                 int exitCode = process.exitValue();
                 if (exitCode == 0) {
                     logger.info("Infer analysis succeeded on attempt {}.", attempt);
-                    
-                    // --- Timer End & Logging ---
                     long durationMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startTime);
                     logger.info("Infer analysis completed in {} ms.", durationMillis);
-
-                    return parseInferResults(tempDir.resolve("report.json").toString(), bugType, analysisFlag);
+                    return parseInferResults(inferOutputDir.resolve("report.json").toString(), bugType, analysisFlag);
                 }
 
-                // Handle non-timeout failure
                 logger.warn("Infer analysis failed on attempt {}/{} with exit code {}.", attempt, maxAttempts, exitCode);
             }
 
             throw new MemoizationAnalysisException(String.format(
-            "Infer failed on all %d attempts. Full output:\n%s",
-            maxAttempts, output));
+                "Infer failed on all %d attempts. Full output:\n%s", maxAttempts, output));
 
         } catch (Exception e) {
             throw new MemoizationAnalysisException("Failed to run Infer analysis with flag " + analysisFlag, e);
         } finally {
-            cleanupDirectory(tempDir);
+            // FIX 3: Clean up both temporary directories after the process is finished.
+            cleanupDirectory(inferOutputDir);
+            cleanupDirectory(aarExtractionDir);
+        }
+    }
+
+    // A helper method to cleanup directories safely.
+    private void cleanupDirectory(Path dir) {
+        if (dir != null && Files.exists(dir)) {
+            try (Stream<Path> walk = Files.walk(dir)) {
+                walk.sorted(Comparator.reverseOrder()).forEach(path -> {
+                    try {
+                        Files.delete(path);
+                    } catch (IOException e) {
+                        logger.error("Failed to delete path during cleanup: {}", path, e);
+                    }
+                });
+            } catch (IOException e) {
+                logger.error("Failed to cleanup temporary directory: {}", dir, e);
+            }
+        }
+    }
+    
+    // FIX 4: The method signature is changed to accept the temporary directory path.
+    private void setupKotlinGradleAndroidBuild(List<String> command, String projectPath, Path aarTempDir) throws MemoizationAnalysisException {
+        logger.info("Setting up Kotlin Gradle Android build command");
+        File initScript = null;
+
+        try {
+            // --- Step 0: Clean Previous Builds ---
+            runCommand(projectPath, "./gradlew", "clean");
+
+            // --- Step 1: Setup Environment Variables ---
+            String androidHome = findAndroidHome();
+            String compileSdkVersion = findCompileSdkVersion(projectPath);
+            String androidJar = Paths.get(androidHome, "platforms", "android-" + compileSdkVersion, "android.jar").toString();
+            if (!Files.exists(Paths.get(androidJar))) {
+                throw new MemoizationAnalysisException("android.jar not found at: " + androidJar);
+            }
+            logger.info("Using android.jar: {}", androidJar);
+
+            // --- Step 2: Run Gradle to Generate R.class ---
+            logger.info("Running './gradlew :app:assembleDebug' to generate R.class and other artifacts...");
+            runCommand(projectPath, "./gradlew", "-q", ":app:assembleDebug");
+
+            String rJarPath;
+            try (Stream<Path> rJarStream = Files.walk(Paths.get(projectPath, "app", "build"))) {
+                rJarPath = rJarStream
+                        .filter(p -> p.toString().endsWith("R.jar"))
+                        .map(Path::toString)
+                        .findFirst()
+                        .orElseThrow(() -> new MemoizationAnalysisException("R.jar not found after Gradle run."));
+            }
+            logger.info("Found R.jar at: {}", rJarPath);
+
+            // --- Step 3: Rebuild the Classpath from Gradle's Output ---
+            logger.info("Processing classpath: extracting code from .aar files...");
+            initScript = createInitGradleScript();
+            String rawClasspath = runCommand(projectPath, "./gradlew", "-q", "--init-script", initScript.getAbsolutePath(), "printClasspath");
+
+            // Use the provided aarTempDir instead of creating a local one.
+            StringBuilder processedClasspath = new StringBuilder();
+
+            for (String path : rawClasspath.split(File.pathSeparator)) {
+                if (path.endsWith(".aar")) {
+                    File classesJar = new File(aarTempDir.toFile(), Paths.get(path).getFileName().toString().replace(".aar", ".jar"));
+                    try (java.util.zip.ZipFile aarFile = new java.util.zip.ZipFile(new File(path))) {
+                        java.util.zip.ZipEntry classesEntry = aarFile.getEntry("classes.jar");
+                        if (classesEntry != null) {
+                            try (InputStream in = aarFile.getInputStream(classesEntry)) {
+                                Files.copy(in, classesJar.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                                processedClasspath.append(File.pathSeparator).append(classesJar.getAbsolutePath());
+                            }
+                        }
+                    }
+                } else if (path.endsWith(".jar")) {
+                    processedClasspath.append(File.pathSeparator).append(path);
+                }
+            }
+            logger.info("Classpath processed successfully.");
+
+            // --- Step 4: Find Kotlin source files ---
+            // FIX 5: Search for sources only in 'app/src/main' to exclude test files.
+            List<String> kotlinFiles;
+            Path mainSrcDir = Paths.get(projectPath, "app", "src", "main");
+            try (Stream<Path> walk = Files.walk(mainSrcDir)) {
+                kotlinFiles = walk.map(Path::toString).filter(f -> f.endsWith(".kt")).collect(Collectors.toList());
+            }
+            if (kotlinFiles.isEmpty()) {
+                throw new MemoizationAnalysisException("No .kt files found in the project's main source directory.");
+            }
+
+            // Find Java source files as well.
+            List<String> javaFiles;
+            try (Stream<Path> walk = Files.walk(mainSrcDir)) {
+                javaFiles = walk.map(Path::toString).filter(f -> f.endsWith(".java")).collect(Collectors.toList());
+            }
+
+            // --- Step 5: Construct the final kotlinc command ---
+            String finalClasspath = androidJar + File.pathSeparator + rJarPath + processedClasspath.toString();
+            Path outputDir = Paths.get(projectPath, "build", "classes", "kotlin", "main");
+            Files.createDirectories(outputDir);
+
+            command.add("kotlinc");
+            command.add("-cp");
+            command.add(finalClasspath);
+            command.addAll(kotlinFiles);
+            if (!javaFiles.isEmpty()) {command.addAll(javaFiles);}
+            command.add("-d");
+            command.add(outputDir.toString());
+
+        } catch (IOException | InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new MemoizationAnalysisException("Error during Kotlin Gradle Android project setup", e);
+        } finally {
+            // FIX 6: Removed the premature cleanup of the temp directory.
+            // It is now handled by the calling `runInfer` method.
+            if (initScript != null) {
+                initScript.delete();
+            }
         }
     }
 
@@ -168,6 +298,13 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
                 return ProjectType.JAVA_MAVEN;
             }
         } else if (isGradle) {
+            if (isAndroidProject(projectPath)) {
+                if (hasKotlinSources(projectPath)) {
+                    return ProjectType.KOTLIN_GRADLE_ANDROID;
+                } else {
+                    return ProjectType.JAVA_GRADLE_ANDROID;
+                }
+            }
             // Gradle project - check if it's Java or Kotlin
             if (hasKotlinSources(projectPath)) {
                 return ProjectType.KOTLIN_GRADLE;
@@ -178,6 +315,13 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
             // No Maven or Gradle, assume standalone .java file
             return ProjectType.STANDALONE_JAVA;
         }
+    }
+
+    /**
+     * Checks if the project is an Android project by looking for AndroidManifest.xml.
+     */
+    private boolean isAndroidProject(String projectPath) {
+        return Files.exists(Paths.get(projectPath, "app", "src", "main", "AndroidManifest.xml"));
     }
 
     /**
@@ -212,14 +356,12 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
         logger.info("Setting up Kotlin Maven build command");
         
         try {
-            // Step 1: Run 'mvn dependency:copy-dependencies'
             logger.info("Running 'mvn dependency:copy-dependencies'...");
             ProcessBuilder depBuilder = new ProcessBuilder("mvn", "dependency:copy-dependencies");
             depBuilder.directory(new File(projectPath));
             depBuilder.redirectErrorStream(true);
             Process depProcess = depBuilder.start();
 
-            // Capture output for debugging
             StringBuilder mvnOutput = new StringBuilder();
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(depProcess.getInputStream()))) {
                 reader.lines().forEach(line -> mvnOutput.append(line).append("\n"));
@@ -230,11 +372,9 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
             }
             logger.info("Maven dependencies copied successfully.");
 
-            // Step 2: Create target/classes directory
             Path targetClasses = Paths.get(projectPath, "target", "classes");
             Files.createDirectories(targetClasses);
 
-            // Step 3: Construct classpath from copied dependencies
             Path dependencyDir = Paths.get(projectPath, "target", "dependency");
             String classpath;
             if (Files.exists(dependencyDir) && Files.isDirectory(dependencyDir)) {
@@ -248,7 +388,6 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
                 classpath = "";
             }
 
-            // Step 4: Find all .kt source files
             List<String> kotlinFiles;
             try (Stream<Path> walk = Files.walk(Paths.get(projectPath, "src"))) {
                 kotlinFiles = walk.map(Path::toString)
@@ -259,7 +398,6 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
                 throw new MemoizationAnalysisException("No .kt files found in the project.");
             }
 
-            // Step 5: Construct the kotlinc command
             command.add("kotlinc");
             if (!classpath.isEmpty()) {
                 command.add("-cp");
@@ -282,7 +420,6 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
         logger.info("Setting up dynamic Kotlin Gradle build command");
         File initScript = null;
         try {
-            // Step 1: Create the init.gradle.kts script to print the classpath
             initScript = File.createTempFile("init", ".gradle.kts");
             try (PrintWriter writer = new PrintWriter(initScript)) {
                 writer.println("allprojects {");
@@ -295,7 +432,6 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
                 writer.println("}");
             }
 
-            // Step 2: Run Gradle to get the classpath string
             logger.info("Running './gradlew printClasspath' to get project classpath...");
             ProcessBuilder cpBuilder = new ProcessBuilder("./gradlew", "-q", "--init-script", initScript.getAbsolutePath(), "printClasspath");
             cpBuilder.directory(new File(projectPath));
@@ -304,7 +440,6 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
             
             StringBuilder classpathOutput = new StringBuilder();
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(cpProcess.getInputStream()))) {
-                // The output might have a trailing newline, which we'll trim later.
                 classpathOutput.append(reader.lines().collect(Collectors.joining()));
             }
 
@@ -319,11 +454,9 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
             String classpath = classpathOutput.toString().trim();
             logger.info("Successfully retrieved classpath from Gradle.");
 
-            // Step 3: Define and create the output directory for kotlinc
             Path outputDir = Paths.get(projectPath, "build", "classes", "kotlin", "main");
             Files.createDirectories(outputDir);
 
-            // Step 4: Find all .kt source files dynamically
             List<String> kotlinFiles;
             try (Stream<Path> walk = Files.walk(Paths.get(projectPath, "src"))) {
                 kotlinFiles = walk.map(Path::toString)
@@ -334,7 +467,6 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
                 throw new MemoizationAnalysisException("No .kt files found in the project's src directory.");
             }
 
-            // Step 5: Construct the final kotlinc command for infer to capture
             command.add("kotlinc");
             if (!classpath.isEmpty()) {
                 command.add("-cp");
@@ -353,7 +485,7 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
             }
         }
     }
-
+    
     /**
      * Sets up build command for Java Gradle projects.
      */
@@ -362,6 +494,116 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
         command.add("./gradlew");
         command.add("clean");
         command.add("build");
+    }
+    
+    /**
+     * Sets up build command for Java Gradle Android projects.
+     */
+    private void setupJavaGradleAndroidBuild(List<String> command) {
+        logger.info("Setting up Java Gradle Android build command.");
+        command.add("./gradlew");
+        command.add("clean");
+        command.add("assembleDebug");
+    }
+
+    private String findAndroidHome() throws MemoizationAnalysisException {
+        String androidHome = System.getenv("ANDROID_HOME");
+        if (androidHome != null && !androidHome.isEmpty() && Files.isDirectory(Paths.get(androidHome))) {
+            logger.info("Using ANDROID_HOME from environment variable: {}", androidHome);
+            return androidHome;
+        }
+        throw new MemoizationAnalysisException("ANDROID_HOME environment variable is not set or does not point to a valid directory. Please set it to your Android SDK location.");
+    }
+
+    private String findCompileSdkVersion(String projectPath) throws IOException, MemoizationAnalysisException {
+        List<Path> buildFiles = List.of(
+            Paths.get(projectPath, "app", "build.gradle"),
+            Paths.get(projectPath, "app", "build.gradle.kts")
+        );
+
+        Pattern pattern = Pattern.compile("\\s*targetSdk(?:Version)?\\s*=?\\s*(\\d+)");
+
+        for (Path buildFile : buildFiles) {
+            if (Files.exists(buildFile)) {
+                try (Stream<String> lines = Files.lines(buildFile)) {
+                    Optional<String> version = lines
+                        .map(pattern::matcher)
+                        .filter(Matcher::find)
+                        .map(matcher -> matcher.group(1))
+                        .findFirst();
+                    if (version.isPresent()) {
+                        logger.info("Found targetSdk '{}' in {}", version.get(), buildFile);
+                        return version.get();
+                    }
+                }
+            }
+        }
+        
+        logger.warn("targetSdk not found, falling back to compileSdk.");
+        Pattern compileSdkPattern = Pattern.compile("\\s*compileSdk(?:Version)?\\s*=?\\s*(\\d+)");
+        for (Path buildFile : buildFiles) {
+            if (Files.exists(buildFile)) {
+                try (Stream<String> lines = Files.lines(buildFile)) {
+                    Optional<String> version = lines
+                        .map(compileSdkPattern::matcher)
+                        .filter(Matcher::find)
+                        .map(matcher -> matcher.group(1))
+                        .findFirst();
+                    if (version.isPresent()) {
+                        logger.info("Found compileSdk '{}' in {}", version.get(), buildFile);
+                        return version.get();
+                    }
+                }
+            }
+        }
+
+        throw new MemoizationAnalysisException("Could not determine compileSdkVersion or targetSdkVersion from build.gradle or build.gradle.kts.");
+    }
+
+    private File createInitGradleScript() throws IOException {
+        File initScript = File.createTempFile("init", ".gradle.kts");
+        try (PrintWriter writer = new PrintWriter(initScript)) {
+            writer.println("allprojects {");
+            writer.println("    if (project.name == \"app\") {");
+            writer.println("        tasks.register(\"printClasspath\") {");
+            writer.println("            doLast {");
+            writer.println("                val classpath = configurations.getByName(\"debugRuntimeClasspath\").joinToString(separator = System.getProperty(\"path.separator\")) { it.absolutePath }");
+            writer.println("                println(classpath)");
+            writer.println("            }");
+            writer.println("        }");
+            writer.println("    }");
+            writer.println("}");
+        }
+        return initScript;
+    }
+
+    private String runCommand(String workingDir, String... command) throws IOException, InterruptedException, MemoizationAnalysisException {
+        ProcessBuilder pb = new ProcessBuilder(command);
+        pb.directory(new File(workingDir));
+        Process process = pb.start();
+
+        StringBuilder output = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
+            reader.lines().forEach(line -> output.append(line).append(System.lineSeparator()));
+        }
+
+        StringBuilder error = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getErrorStream()))) {
+            reader.lines().forEach(line -> error.append(line).append(System.lineSeparator()));
+        }
+
+        if (!process.waitFor(5, TimeUnit.MINUTES)) {
+            process.destroyForcibly();
+            throw new MemoizationAnalysisException("Command timed out: " + String.join(" ", command));
+        }
+
+        if (process.exitValue() != 0) {
+            throw new MemoizationAnalysisException(
+                "Command failed with exit code " + process.exitValue() + ": " + String.join(" ", command) +
+                "\nOutput:\n" + output + "\nError:\n" + error
+            );
+        }
+        return output.toString().trim();
     }
 
     /**
@@ -566,21 +808,4 @@ public class InferPurityAnalyzer implements PurityAnalyzer {
             throw new MemoizationAnalysisException("Failed to check for Infer availability.", e);
         }
     }    
-    
-    private void cleanupDirectory(Path dir) {
-        if (dir != null && Files.exists(dir)) {
-            try (Stream<Path> walk = Files.walk(dir)) {
-                walk.sorted(Comparator.reverseOrder()).map(Path::toFile).forEach(File::delete);
-            } catch (IOException e) {
-                logger.warn("Failed to cleanup temporary directory: {}", dir.toAbsolutePath(), e);
-            }
-        }
-    }
 }
-
-/**
- * TODO:
- * add support for android projects, i.e. maven or gradle instead of javac
-    * first check if infer working fine with maven
- * add support for kotlinc
- */

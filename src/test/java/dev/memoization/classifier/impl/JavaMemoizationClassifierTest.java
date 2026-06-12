@@ -2,6 +2,7 @@ package dev.memoization.classifier.impl;
 
 import dev.memoization.classifier.MemoizationAnalysisException;
 import dev.memoization.classifier.PurityAnalyzer;
+import dev.memoization.classifier.ProjectType;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -161,10 +162,10 @@ class JavaMemoizationClassifierTest {
         Set<String> impureMethods = new HashSet<>();
         impureMethods.add("<com.example.Service: void impureMethod(int)>");
         
-        when(mockPurityAnalyzer.getImpureMethods(anyString())).thenReturn(impureMethods);
+        when(mockPurityAnalyzer.getImpureMethods(anyString(), ProjectType.JAVA_MAVEN)).thenReturn(impureMethods);
         
         // Just verify the mock is set up correctly
-        Set<String> result = mockPurityAnalyzer.getImpureMethods("any-path");
+        Set<String> result = mockPurityAnalyzer.getImpureMethods("any-path", ProjectType.JAVA_MAVEN);
         assertNotNull(result);
         assertEquals(1, result.size());
         assertTrue(result.contains("<com.example.Service: void impureMethod(int)>"));

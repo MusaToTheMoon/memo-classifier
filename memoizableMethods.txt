@@ -1,0 +1,9 @@
+<com.sanad.gemini_2_dot_5_pro_preview.scientificcalculator.MainActivity: double evaluateExpression(java.lang.String)>
+<com.sanad.gemini_2_dot_5_pro_preview.scientificcalculator.MainActivity: int getPrecedence(java.lang.String)>
+<com.sanad.gemini_2_dot_5_pro_preview.scientificcalculator.MainActivity: boolean isOperator(java.lang.String)>
+<com.sanad.gemini_2_dot_5_pro_preview.scientificcalculator.MainActivity: double factorial(int)>
+<com.sanad.gemini_2_dot_5_pro_preview.scientificcalculator.MainActivity: boolean isBinaryOperator(java.lang.String)>
+<com.sanad.gemini_2_dot_5_pro_preview.scientificcalculator.MainActivity: double applyBinaryOp(java.lang.String,double,double)>
+<com.sanad.gemini_2_dot_5_pro_preview.scientificcalculator.MainActivity: boolean isNumeric(java.lang.String)>
+<com.sanad.gemini_2_dot_5_pro_preview.scientificcalculator.MainActivity: boolean isFunction(java.lang.String)>
+<com.sanad.gemini_2_dot_5_pro_preview.scientificcalculator.MainActivity: double applyUnaryOp(java.lang.String,double)>

@@ -1,6 +1,8 @@
 package dev.memoization;
 
 import dev.memoization.classifier.MemoizationAnalysisException;
+import dev.memoization.classifier.ProjectType;
+import dev.memoization.classifier.MemoizationClassifier.FinalResult;
 import dev.memoization.classifier.impl.InferPurityAnalyzer;
 import dev.memoization.classifier.impl.JavaMemoizationClassifier;
 import org.slf4j.Logger;
@@ -37,7 +39,7 @@ public class DotJavaRunner {
             
             // Step 2: Test purity analysis first
             System.out.println("\n2. Running purity analysis with Infer...");
-            Set<String> impureMethods = purityAnalyzer.getImpureMethods(projectPath);
+            Set<String> impureMethods = purityAnalyzer.getImpureMethods(projectPath, ProjectType.STANDALONE_JAVA);
             
             System.out.println("Found " + impureMethods.size() + " impure methods:");
             if (impureMethods.isEmpty()) {
@@ -55,7 +57,7 @@ public class DotJavaRunner {
             
             // Step 4: Find memoizable methods
             System.out.println("\n4. Finding memoizable methods...");
-            List<String> memoizableMethods = classifier.findMemoizableMethods(projectPath, dotJava);
+            List<String> memoizableMethods = classifier.findMemoizableMethods(projectPath, dotJava, ProjectType.STANDALONE_JAVA).pureMethods();
             
             System.out.println("\nFound " + memoizableMethods.size() + " memoizable methods:");
             if (memoizableMethods.isEmpty()) {

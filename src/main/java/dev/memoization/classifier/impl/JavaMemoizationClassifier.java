@@ -2,22 +2,30 @@ package dev.memoization.classifier.impl;
 
 import dev.memoization.classifier.MemoizationAnalysisException;
 import dev.memoization.classifier.MemoizationClassifier;
-import dev.memoization.classifier.MethodInfo;
 import dev.memoization.classifier.PurityAnalyzer;
+import dev.memoization.classifier.ProjectType;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import sootup.java.bytecode.inputlocation.ApkAnalysisInputLocation;
 import sootup.core.inputlocation.AnalysisInputLocation;
-import sootup.core.model.SootClass;
+import sootup.core.model.Body;
+// import sootup.core.model.SootClass;
 import sootup.core.model.SootMethod;
 import sootup.core.model.SourceType;
-import sootup.core.types.Type;
-import sootup.core.signatures.MethodSignature;
+import sootup.core.signatures.FieldSignature;
+// import sootup.core.types.Type;
+// import sootup.core.signatures.MethodSignature;
 import sootup.java.bytecode.frontend.inputlocation.JavaClassPathAnalysisInputLocation;
 import sootup.java.bytecode.frontend.inputlocation.JrtFileSystemAnalysisInputLocation;
 import sootup.java.bytecode.frontend.inputlocation.OTFCompileAnalysisInputLocation;
 import sootup.java.core.JavaSootClass;
+import sootup.java.core.JavaSootField;
 import sootup.java.core.views.JavaView;
-import sootup.java.frontend.inputlocation.JavaSourcePathAnalysisInputLocation;
+import sootup.core.transform.BodyInterceptor;
+import sootup.core.types.ClassType;
+// import sootup.java.frontend.inputlocation.JavaSourcePathAnalysisInputLocation;
+import net.dongliu.apk.parser.ApkFile;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -26,21 +34,37 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import java.io.File;
+
+import sootup.core.jimple.common.ref.JFieldRef;
+import sootup.core.jimple.common.ref.JInstanceFieldRef;
+import sootup.core.jimple.common.ref.JStaticFieldRef;
+import sootup.core.jimple.common.stmt.Stmt;
+// import sootup.core.model.Unit;
+import sootup.core.jimple.basic.Value;
+import sootup.core.jimple.common.ref.Ref;
+
 
 public class JavaMemoizationClassifier implements MemoizationClassifier {
 
+    
+
     private static final Logger logger = LoggerFactory.getLogger(JavaMemoizationClassifier.class);
     private final PurityAnalyzer purityAnalyzer;
+    private JavaView view;
 
     // Pattern to extract parameters from Soot signature: <class: returnType
     // methodName(param1,param2,...)>
@@ -71,13 +95,13 @@ public class JavaMemoizationClassifier implements MemoizationClassifier {
 
         AnalysisInputLocation jarLocation = new JavaClassPathAnalysisInputLocation(jarPath, SourceType.Application);
         // AnalysisInputLocation runtimeLocation = new JrtFileSystemAnalysisInputLocation(SourceType.Library);
-        JavaView view = new JavaView(List.of(jarLocation));
+        this.view = new JavaView(List.of(jarLocation));
 
-        System.out.println("Total no. classes: " + view.getClasses().toList().size());
+        System.out.println("Total no. classes: " + this.view.getClasses().size());
 
         // Filter classes to only those in the identified application package
         List<JavaSootClass> userClasses = new ArrayList<>();
-        view.getClasses().forEach(sc -> {
+        this.view.getClasses().forEach(sc -> {
             if (sc.getName().startsWith(appPackage)) {
                 userClasses.add(sc);
             }
@@ -93,10 +117,10 @@ public class JavaMemoizationClassifier implements MemoizationClassifier {
         logger.info("Dynamically identified application package from Gradle JAR as: {}", appPackage);
 
         AnalysisInputLocation jarLocation = new JavaClassPathAnalysisInputLocation(jarPath, SourceType.Application);
-        JavaView view = new JavaView(List.of(jarLocation));
+        this.view = new JavaView(List.of(jarLocation));
 
         List<JavaSootClass> userClasses = new ArrayList<>();
-        view.getClasses().forEach(sc -> {
+        this.view.getClasses().forEach(sc -> {
             if (sc.getName().startsWith(appPackage)) {
                 userClasses.add(sc);
             }
@@ -106,16 +130,37 @@ public class JavaMemoizationClassifier implements MemoizationClassifier {
         return userClasses;
     }
 
+    private List<JavaSootClass> getUserClassesFromApk(String apkPath) throws MemoizationAnalysisException {
+        logger.info("Analyzing APK file: {}", apkPath);
+
+        String appPackage = findApplicationPackageGradleApk(apkPath);
+        logger.info("Dynamically identified application package from APK as: {}", appPackage);
+
+        Path path = Paths.get(apkPath);
+        AnalysisInputLocation inputLocation = new ApkAnalysisInputLocation(path, SourceType.Application);
+        this.view = new JavaView(List.of(inputLocation));
+
+        List<JavaSootClass> userClasses = new ArrayList<>();
+        this.view.getClasses().forEach(sc -> {
+            if (sc.getName().startsWith(appPackage) && sc.isApplicationClass()) {
+                userClasses.add(sc);
+            }
+        });
+
+        logger.info("Found {} user classes to analyze in package {} from APK {}", userClasses.size(), appPackage, apkPath);
+        return userClasses;
+    }
+
     // Kotlin
     private List<JavaSootClass> getUserClassesFromGenericJar(String jarPath) throws MemoizationAnalysisException {
         logger.info("Analyzing generic JAR, treating all classes as application classes: {}", jarPath);
         // System.out.println("Analyzing generic JAR: " + jarPath);
         // System.exit(0);
         AnalysisInputLocation jarLocation = new JavaClassPathAnalysisInputLocation(jarPath, SourceType.Application);
-        JavaView view = new JavaView(List.of(jarLocation));
+        this.view = new JavaView(List.of(jarLocation));
 
         List<JavaSootClass> userClasses = new ArrayList<>();
-        view.getClasses().forEach(sc -> {
+        this.view.getClasses().forEach(sc -> {
             if (sc.isApplicationClass()) {
                 userClasses.add(sc);
             }
@@ -142,11 +187,11 @@ public class JavaMemoizationClassifier implements MemoizationClassifier {
         AnalysisInputLocation sourceLocation = new OTFCompileAnalysisInputLocation(dotJavaPath);
         AnalysisInputLocation runtimeLocation = new JrtFileSystemAnalysisInputLocation();
         List<AnalysisInputLocation> inputLocations = Arrays.asList(sourceLocation, runtimeLocation);
-        JavaView view = new JavaView(inputLocations);
+        this.view = new JavaView(inputLocations);
 
         // Filter classes to only those defined in the source input location
         List<JavaSootClass> userClasses = new ArrayList<>();
-        view.getClasses().forEach(sc -> {
+        this.view.getClasses().forEach(sc -> {
             if (sc.isApplicationClass()) {
                 userClasses.add(sc);
             }
@@ -157,25 +202,25 @@ public class JavaMemoizationClassifier implements MemoizationClassifier {
     }
 
     @Override
-    public List<String> findMemoizableMethods(String projectPath, String filePath) throws MemoizationAnalysisException {
+    public FinalResult findMemoizableMethods(String projectPath, String filePath, ProjectType projectType) throws MemoizationAnalysisException {
         logger.info("Starting memoization analysis for source folder: {}", projectPath);
 
         // Step 1: Get the set of IMPURE Soot signatures from the analyzer.
-        Set<String> impureSignatures = purityAnalyzer.getImpureMethods(projectPath);
+        Set<String> impureSignatures = purityAnalyzer.getImpureMethods(projectPath, projectType);
         logger.info("Found {} impure methods via {}", impureSignatures.size(),
                 purityAnalyzer.getClass().getSimpleName());
 
         // Step 2: Get user classes based on the input type (JAR or .java file)
         List<JavaSootClass> userClasses;
         if (filePath.toLowerCase().endsWith(".jar")) {
-            if (isGradleProject(projectPath)) {
-                // System.out.println("GRADLE FOOOOOO");
-                // System.exit(0);
-                userClasses = getUserClassesFromGradleJar(filePath);
-            } else if (isKotlinProject(projectPath)) {
+            if (isKotlinProject(projectPath)) {
                 // System.out.println("KOTLIN FOOOOOO");
                 // System.exit(0);
                 userClasses = getUserClassesFromGenericJar(filePath); // Keep generic for Kotlin
+            } else if (isGradleProject(projectPath)) {
+                // System.out.println("GRADLE FOOOOOO");
+                // System.exit(0);
+                userClasses = getUserClassesFromGradleJar(filePath);
             } else {
                 // System.out.println("MAVEN FOOOOOO");
                 // System.exit(0);
@@ -183,23 +228,30 @@ public class JavaMemoizationClassifier implements MemoizationClassifier {
             }
         } else if (filePath.toLowerCase().endsWith(".java")) {
             userClasses = getUserClassesFromDotJava(filePath);
+        } else if (filePath.toLowerCase().endsWith(".apk")) {
+            userClasses = getUserClassesFromApk(filePath);
         } else {
             throw new MemoizationAnalysisException(
-                "Unsupported file type: " + filePath + ". Only .jar and .java files are supported.");
+                "Unsupported file type: " + filePath + ". Only .jar, .java, and .apk files are supported.");
         }
 
         // Step 3: Perform analysis on the filtered user classes
         return performAnalysis(userClasses, impureSignatures);
     }
 
-    private List<String> performAnalysis(List<JavaSootClass> userClasses, Set<String> impureSignatures) {
+    private FinalResult performAnalysis(List<JavaSootClass> userClasses, Set<String> impureSignatures) {
         Set<String> pureMethods = new HashSet<>();
+        Set<String> possiblyPureMethods = new HashSet<>();
         
         userClasses.forEach(sootClass -> {
             for (SootMethod method : sootClass.getMethods()) {
                 String currentSignature = method.getSignature().toString();
                 if (!impureSignatures.contains(currentSignature) && isMemoizable(currentSignature)) {
-                    pureMethods.add(currentSignature);
+                    if (!readsMutableFields(method)) {
+                        pureMethods.add(currentSignature);
+                    } else {
+                        possiblyPureMethods.add(currentSignature);
+                    }
                 }
             }
         });
@@ -207,7 +259,7 @@ public class JavaMemoizationClassifier implements MemoizationClassifier {
         logger.info("Identified {} pure methods after filtering.", pureMethods.size());
         logger.info("Returning {} pure methods. Further memoization checks can be added here.", pureMethods.size());
 
-        return new ArrayList<>(pureMethods);
+        return new FinalResult(new ArrayList<>(pureMethods), new ArrayList<>(possiblyPureMethods));
     }
 
     private boolean isKotlinProject(String projectPath) {
@@ -225,11 +277,29 @@ public class JavaMemoizationClassifier implements MemoizationClassifier {
 
     private boolean isGradleProject(String projectPath) {
         Path projectDir = Paths.get(projectPath);
-        // Check for build.gradle, or settings.gradle/settings.gradle.kts
+        // Check for build.gradle, build.gradle.kts, settings.gradle, or settings.gradle.kts
         return Files.exists(projectDir.resolve("build.gradle")) ||
-               Files.exists(projectDir.resolve("settings.gradle"));
+               Files.exists(projectDir.resolve("build.gradle.kts")) ||
+               Files.exists(projectDir.resolve("settings.gradle")) ||
+               Files.exists(projectDir.resolve("settings.gradle.kts"));
     }
 
+    public String findApplicationPackageGradleApk(String apkPath) throws MemoizationAnalysisException {
+        try (ApkFile apkFile = new ApkFile(new File(apkPath))) {
+            String packageName = apkFile.getApkMeta().getPackageName();
+            if (packageName != null && !packageName.isBlank()) {
+                return packageName;
+            }
+        } catch (Exception e) {
+            throw new MemoizationAnalysisException("Error reading APK: " + apkPath, e);
+        }
+
+        throw new MemoizationAnalysisException(
+                "Could not determine application package for APK: " + apkPath
+                        + ". No package name found in AndroidManifest.xml.");
+    }
+
+    // for Gradle-generated JARs
     private String findApplicationPackageGradle(String jarPath) throws MemoizationAnalysisException {
         try (JarFile jarFile = new JarFile(jarPath)) {
             java.util.jar.Manifest manifest = jarFile.getManifest();
@@ -251,6 +321,7 @@ public class JavaMemoizationClassifier implements MemoizationClassifier {
                         + ". No 'Main-Class' attribute found in MANIFEST.MF.");
     }
 
+    // maven-generated JARs
     private String findApplicationPackage(String jarPath) throws MemoizationAnalysisException {
         try (JarFile jarFile = new JarFile(jarPath)) {
             Enumeration<JarEntry> entries = jarFile.entries();
@@ -290,6 +361,38 @@ public class JavaMemoizationClassifier implements MemoizationClassifier {
         // A method is memoizable if it has immutable parameters and immutable return
         // type
         return hasImmutableParameters(methodSignature) && hasImmutableReturn(methodSignature);
+    }
+
+    public boolean readsMutableFields(SootMethod method) {
+        // An abstract or native method doesn't have a body to analyze.
+        if (!method.isConcrete() || !method.hasBody()) {
+            return false;
+        }
+
+        Body body = method.getBody();
+
+        // Iterate over each statement (Unit) in the method body.
+        for (Stmt stmt : body.getStmts()) {
+            // Each statement has "use boxes" that contain the values it reads.
+            // For example, in "x = y.f;", the use box would contain "y.f".
+            for (Value useValue : stmt.getUses().collect(Collectors.toList())) {
+                // A FieldRef represents access to a static or instance field.
+                // if (useValue instanceof JStaticFieldRef || useValue instanceof JInstanceFieldRef) {
+                if (useValue instanceof JFieldRef) {
+                    // We found a statement that reads a field.
+                    FieldSignature fieldSignature = ((JFieldRef) useValue).getFieldSignature();
+                    Optional<JavaSootField> optField = this.view.getField(fieldSignature);
+                    if (optField.isPresent()) {
+                        if (!optField.get().isFinal()) {
+                            // Found a read of a mutable (non-final) field.
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        // If we finish the loop without finding any field reads, return false.
+        return false;
     }
 
     @Override

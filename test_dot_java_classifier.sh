@@ -1,14 +1,11 @@
 #!/bin/bash
 
-# Test script for JavaMemoizationClassifier with InferPurityAnalyzer
-# Usage: ./test_classifier.sh [project_path]
-
 set -e  # Exit on any error
 
 # Default project path if none provided
-DEFAULT_PROJECT="/Users/musanto/Documents/Karim_Research/Memoization/infer_testing/linked_list_demo"
+DEFAULT_PROJECT="/Users/musanto/Documents/Karim_Research/Memoization/infer_testing/linked_list_demo_projects/linked_list_demo"
 PROJECT_PATH="${1:-$DEFAULT_PROJECT}"
-JAVA_PATH="/Users/musanto/Documents/Karim_Research/Memoization/infer_testing/linked_list_demo/LinkedListDemo.java"
+JAVA_PATH="/Users/musanto/Documents/Karim_Research/Memoization/infer_testing/linked_list_demo_projects/linked_list_demo/LinkedListDemo.java"
 
 echo "Testing JavaMemoizationClassifier with project: $PROJECT_PATH"
 echo
